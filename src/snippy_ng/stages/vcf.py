@@ -1,9 +1,10 @@
+import os
 from pathlib import Path
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Literal, Optional
 
 from snippy_ng.stages import BaseStage, BaseOutput
 from snippy_ng.dependencies import bcftools
-from snippy_ng.envvars import EnvVarInt
+from snippy_ng.envvars import EnvVarFloat, EnvVarInt, candidate_envvar_names
 from snippy_ng.logging import logger
 from snippy_ng.stages.masks import resolve_min_depth
 from snippy_ng.utils.vcf import filter_variant_context_vcf
@@ -14,9 +15,43 @@ HOM_REF_GT = {"0/0", "0|0"}
 HOM_ALT_GT = {"1/1", "1|1"}
 MIXED_SITE_GT_FILTER = " || ".join(f'GT="{gt}"' for gt in HET_GT)
 
+# Caller/platform defaults from the simplified rules in Ryan Wick's ONT
+# variant-calling study. Environment variables override these when set.
+VARIANT_QUALITY_DEFAULTS: dict[tuple[str, str], dict[str, float]] = {
+    ("illumina", "freebayes"): {
+        "min_qual_snp": 60.0,
+        "min_qual_indel": 60.0,
+        "min_qual_over_depth": 15.0,
+        "min_af": 0.6,
+        "min_mqm": 50.0,
+    },
+    ("ont", "freebayes"): {
+        "min_qual_snp": 40.0,
+        "min_qual_indel": 100.0,
+        "min_qual_over_depth": 8.0,
+        "min_af": 0.6,
+        "min_mqm": 0.0,
+    },
+    ("ont", "clair3"): {
+        "min_qual_snp": 15.0,
+        "min_qual_indel": 15.0,
+        "min_qual_over_depth": 0.0,
+        "min_af": 0.5,
+        "min_mqm": 0.0,
+    },
+}
 
-class VcfFilterOutput(BaseOutput):
-    vcf: Path = Field(..., description="Filtered and normalized VCF file")
+VARIANT_QUALITY_ENV_VARS = {
+    "min_qual_snp": "VARIANT_QUALITY_MIN_QUAL_SNP",
+    "min_qual_indel": "VARIANT_QUALITY_MIN_QUAL_INDEL",
+    "min_qual_over_depth": "VARIANT_QUALITY_MIN_QUAL_OVER_DEPTH",
+    "min_af": "VARIANT_QUALITY_MIN_AF",
+    "min_mqm": "VARIANT_QUALITY_MIN_MQM",
+}
+
+
+class VcfNormalisationOutput(BaseOutput):
+    vcf: Path = Field(..., description="Normalized VCF file")
 
 
 class VariantContextFilterOutput(BaseOutput):
@@ -222,20 +257,16 @@ class VcfConsensusFilter(BaseStage):
         ]
 
 
-class VcfFilter(BaseStage):
+class VcfNormalisation(BaseStage):
     vcf: Path = Field(..., description="Input VCF file to filter")
     reference: Path = Field(..., description="Reference FASTA file")
-    min_depth_file: Optional[Path] = Field(
-        default=None,
-        description="File with a dynamically computed minimum depth threshold",
-    )
 
     _dependencies = [bcftools]
 
     @property
-    def output(self) -> VcfFilterOutput:
+    def output(self) -> VcfNormalisationOutput:
         filtered_vcf = f"{self.prefix}.filtered.vcf"
-        return VcfFilterOutput(vcf=filtered_vcf)
+        return VcfNormalisationOutput(vcf=filtered_vcf)
 
     def test_check_if_vcf_has_variants(self):
         """Test that the output VCF file is not empty."""
@@ -320,22 +351,240 @@ class VariantContextFilter(BaseStage):
         ]
 
 
-class VcfFilterShort(VcfFilter):
-    """
-    Filter VCF files using Samtools to remove unwanted variants.
+class VariantQualityFilterOutput(BaseOutput):
+    vcf: Path = Field(..., description="VCF after quality-based variant filtering")
+
+
+class VariantQualityFilter(BaseStage):
+    """Apply caller-independent variant quality filters.
+
+    The defaults are the simplified ONT freebayes rules from Ryan Wick's
+    bacterial variant-calling study: QUAL/DP >= 8, QUAL >= 40 for SNPs or
+    100 for indels, and AF >= 0.6. Callers with different characteristics can
+    override the thresholds; a threshold of 0 disables that filter.
     """
 
-    min_qual: float = Field(
-        100.0, description="Mark variants below this QUAL threshold as LowQual"
-    )
+    vcf: Path = Field(..., description="Input VCF")
     min_depth: int = Field(
-        10, description="Mark variants below this depth threshold as LOWDEPTH"
+        10, description="Mark variants with depth below this value as LOWDEPTH"
     )
+    min_depth_file: Optional[Path] = Field(
+        default=None,
+        description="File with a dynamically computed minimum depth threshold",
+    )
+    caller: Optional[str] = Field(
+        default=None,
+        description="Variant caller used to choose the paper default thresholds",
+    )
+    platform: Literal["illumina", "ont"] = Field(
+        default="ont", description="Read platform used to choose the paper default thresholds"
+    )
+    min_qual_snp: Annotated[
+        float,
+        EnvVarFloat(
+            40.0,
+            "VARIANT_QUALITY_MIN_QUAL_SNP",
+            description="Mark SNPs with QUAL below this value as LowQual",
+        ),
+    ]
+    min_qual_indel: Annotated[
+        float,
+        EnvVarFloat(
+            100.0,
+            "VARIANT_QUALITY_MIN_QUAL_INDEL",
+            description="Mark non-SNP variants with QUAL below this value as LowQual",
+        ),
+    ]
+    min_qual_over_depth: Annotated[
+        float,
+        EnvVarFloat(
+            8.0,
+            "VARIANT_QUALITY_MIN_QUAL_OVER_DEPTH",
+            description="Mark variants with QUAL/depth below this value as LowQual",
+        ),
+    ]
+    min_af: Annotated[
+        float,
+        EnvVarFloat(
+            0.6,
+            "VARIANT_QUALITY_MIN_AF",
+            description="Mark variants with allele frequency below this value as LowQual",
+        ),
+    ]
+    min_mqm: Annotated[
+        float,
+        EnvVarFloat(
+            0.0,
+            "VARIANT_QUALITY_MIN_MQM",
+            description="Mark variants with freebayes MQM below this value as LowQual",
+        ),
+    ]
+
+    def model_post_init(self, __context) -> None:
+        defaults = VARIANT_QUALITY_DEFAULTS.get(
+            (self.platform, self.caller or "freebayes")
+        )
+        if defaults is None:
+            return
+        for field, value in defaults.items():
+            if field in self.model_fields_set:
+                continue
+            env_name = VARIANT_QUALITY_ENV_VARS[field]
+            if not any(name in os.environ for name in candidate_envvar_names(env_name)):
+                setattr(self, field, value)
+
+    @property
+    def output(self) -> VariantQualityFilterOutput:
+        return VariantQualityFilterOutput(vcf=Path(f"{self.prefix}.quality.vcf"))
+
+    @property
+    def enabled(self) -> bool:
+        return (
+            self.min_depth > 0
+            or self.min_depth_file is not None
+            or any(
+                threshold > 0
+                for threshold in (
+                    self.min_qual_snp,
+                    self.min_qual_indel,
+                    self.min_qual_over_depth,
+                    self.min_af,
+                    self.min_mqm,
+                )
+            )
+        )
+
+    def _vcf_header_tags(self) -> set[str]:
+        """Return INFO/FORMAT tag names from the input VCF header."""
+        tags: set[str] = set()
+        try:
+            with open(self.vcf, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith("#CHROM"):
+                        break
+                    if line.startswith("##INFO=<ID="):
+                        tags.add(f"INFO/{line.split('##INFO=<ID=', 1)[1].split(',', 1)[0]}")
+                    elif line.startswith("##FORMAT=<ID="):
+                        tags.add(f"FMT/{line.split('##FORMAT=<ID=', 1)[1].split(',', 1)[0]}")
+        except OSError:
+            # The input can be produced by an earlier stage that has not run
+            # yet while commands are being inspected (tests or dry runs).
+            return set()
+        return tags
+
+    @staticmethod
+    def _resolve_tag(header_tags: set[str], *candidates: str) -> str | None:
+        if not header_tags:
+            return candidates[0]
+        for candidate in candidates:
+            if candidate in header_tags:
+                return candidate
+        return None
+
+    def _quality_expression(self, header_tags: set[str]) -> str | None:
+        conditions: list[str] = []
+
+        snp_qual = self.min_qual_snp
+        indel_qual = self.min_qual_indel
+        if snp_qual > 0 and indel_qual > 0:
+            conditions.append(
+                f'((strlen(REF)==1 && strlen(ALT)==1 && QUAL<{snp_qual:g}) || '
+                f'(strlen(REF)!=strlen(ALT) && QUAL<{indel_qual:g}))'
+            )
+        elif snp_qual > 0:
+            conditions.append(
+                f'(strlen(REF)==1 && strlen(ALT)==1 && QUAL<{snp_qual:g})'
+            )
+        elif indel_qual > 0:
+            conditions.append(
+                f'(strlen(REF)!=strlen(ALT) && QUAL<{indel_qual:g})'
+            )
+
+        if self.min_qual_over_depth > 0:
+            depth_tag = self._resolve_tag(header_tags, "INFO/DP", "FMT/DP")
+            if depth_tag is not None:
+                conditions.append(
+                    f'({depth_tag}>0 && QUAL/{depth_tag}<{self.min_qual_over_depth:g})'
+                )
+
+        if self.min_af > 0:
+            af_tag = self._resolve_tag(header_tags, "INFO/AF", "FMT/AF")
+            if af_tag is not None:
+                conditions.append(f'{af_tag}<{self.min_af:g}')
+
+        if self.min_mqm > 0 and (not header_tags or "INFO/MQM" in header_tags):
+            conditions.append(f'INFO/MQM<{self.min_mqm:g}')
+
+        return " || ".join(conditions) if conditions else None
 
     def create_commands(self, ctx) -> List:
-        """Constructs the samtools view command for filtering."""
         min_depth = resolve_min_depth(self.min_depth, self.min_depth_file)
+        expression = self._quality_expression(self._vcf_header_tags())
 
+        commands = []
+        input_arg = str(self.vcf)
+        if min_depth > 0:
+            commands.append(
+                self.shell_cmd(
+                    [
+                        "bcftools",
+                        "filter",
+                        "-s",
+                        "LOWDEPTH",
+                        "-m",
+                        "+",
+                        "-e",
+                        f"FMT/DP<{min_depth}",
+                        input_arg,
+                    ],
+                    description=(
+                        f"Mark variants with DP<{min_depth} as LOWDEPTH "
+                        "and preserve existing FILTER labels"
+                    ),
+                )
+            )
+            input_arg = "-"
+        if expression is not None:
+            commands.append(
+                self.shell_cmd(
+                    [
+                        "bcftools",
+                        "filter",
+                        "-s",
+                        "LowQual",
+                        "-m",
+                        "+",
+                        "-e",
+                        expression,
+                        input_arg,
+                    ],
+                    description="Mark variants failing quality thresholds as LowQual",
+                )
+            )
+
+        if not commands:
+            return [
+                self.shell_cmd(
+                    ["bcftools", "view", str(self.vcf)],
+                    description="No applicable quality filters; copy VCF",
+                    output_file=self.output.vcf,
+                )
+            ]
+
+        return [
+            self.shell_pipe(
+                commands=commands,
+                description="Apply depth and quality variant filters",
+                output_file=self.output.vcf,
+            )
+        ]
+
+
+class VcfNormalisationShort(VcfNormalisation):
+    """Normalize and split variants; quality marking is a separate stage."""
+
+    def create_commands(self, ctx) -> List:
+        """Constructs the bcftools normalization pipeline."""
         # Build the post-norm filter. We filter AFTER splitting/normalizing and after recomputing TYPE.
         base_filter = " && ".join(['ALT!="*"'])
         ram_gb_param = ["-m", f"{ctx.ram}G"] if ctx.ram else []
@@ -374,20 +623,6 @@ class VcfFilterShort(VcfFilter):
                     "bcftools",
                     "filter",
                     "-s",
-                    "LowQual",
-                    "-m",
-                    "+",
-                    "-e",
-                    f"QUAL<{self.min_qual}",
-                    "-",
-                ],
-                description=f"Mark variants with QUAL<{self.min_qual} as LowQual and others as PASS",
-            ),
-            self.shell_cmd(
-                [
-                    "bcftools",
-                    "filter",
-                    "-s",
                     "MIXEDSITE",
                     "-m",
                     "+",
@@ -406,24 +641,6 @@ class VcfFilterShort(VcfFilter):
             ),
         ]
 
-        if min_depth > 0:
-            commands.append(
-                self.shell_cmd(
-                    [
-                        "bcftools",
-                        "filter",
-                        "-s",
-                        "LOWDEPTH",
-                        "-m",
-                        "+",
-                        "-e",
-                        f"FMT/DP<{min_depth}",
-                        "-",
-                    ],
-                    description=f"Mark variants with DP<{min_depth} as LOWDEPTH and preserve existing FILTER labels",
-                )
-            )
-
         bcftools_pipeline = self.shell_pipe(
             commands=commands,
             description="Normalize, recompute TYPE, filter, and annotate variants",
@@ -432,43 +649,24 @@ class VcfFilterShort(VcfFilter):
         return [bcftools_pipeline]
 
 
-class VcfFilterAsm(VcfFilterShort):
-    """
-    Filter VCF files for assemblies using bcftools to remove unwanted variants.
-    """
-
-    min_qual: float = Field(
-        60, description="Minimum QUAL score for assembly-based calling"
-    )
-    min_depth: int = Field(1, description="Minimum depth for assembly-based calling")
+class VcfNormalisationAsm(VcfNormalisationShort):
+    """Normalize assembly-based VCFs; quality marking is a separate stage."""
 
 
-class VcfFilterLong(VcfFilter):
-    """
-    Filter VCF files for long-read variant calling using bcftools to remove unwanted variants.
+class VcfNormalisationLong(VcfNormalisation):
+    """Normalize long-read calling VCFs before quality and context filtering.
 
-    This pipeline handles long-read specific filtering including:
-    - Reheadering with all reference contigs
-    - Making heterozygous calls homozygous for the allele with most depth
-    - Filtering out non-alt alleles and missing alleles
-    - Normalizing and left-aligning indels
-    - Removing long indels and duplicates
-    - Converting to haploid genotypes
+    This includes reheadering with all reference contigs, removing non-alt
+    alleles, normalizing and left-aligning indels, splitting multiallelics,
+    dropping excessively long indels, recomputing TYPE, sorting, and marking
+    heterozygous sites as MIXEDSITE.
     """
 
     reference_index: Path = Field(..., description="Reference FASTA index file (.fai)")
-    min_qual: Optional[float] = Field(
-        None, description="Mark variants below this QUAL threshold as LowQual"
-    )
-    min_depth: int = Field(
-        10, description="Mark variants below this depth threshold as LOWDEPTH"
-    )
     max_indel: int = Field(10000, description="Maximum indel length to keep")
 
     def create_commands(self, ctx) -> List:
         """Constructs the bcftools pipeline for long-read variant filtering."""
-        min_depth = resolve_min_depth(self.min_depth, self.min_depth_file)
-
         # Create temp files for contigs and header
         contigs_file = f"{self.prefix}.contigs.txt"
         header_file = f"{self.prefix}.header.txt"
@@ -565,42 +763,6 @@ class VcfFilterLong(VcfFilter):
                 description="Mark heterozygous 0/1, 1/0, 0|1, and 1|0 genotypes as MIXEDSITE and preserve existing FILTER labels",
             ),
         ]
-
-        if min_depth > 0:
-            pipeline_commands.append(
-                self.shell_cmd(
-                    [
-                        "bcftools",
-                        "filter",
-                        "-s",
-                        "LOWDEPTH",
-                        "-m",
-                        "+",
-                        "-e",
-                        f"FMT/DP<{min_depth}",
-                        "-",
-                    ],
-                    description=f"Mark variants with DP<{min_depth} as LOWDEPTH and preserve existing FILTER labels",
-                )
-            )
-
-        if self.min_qual is not None:
-            pipeline_commands.append(
-                self.shell_cmd(
-                    [
-                        "bcftools",
-                        "filter",
-                        "-s",
-                        "LowQual",
-                        "-m",
-                        "+",
-                        "-e",
-                        f"QUAL<{self.min_qual}",
-                        "-",
-                    ],
-                    description=f"Mark variants with QUAL<{self.min_qual} as LowQual and others as PASS",
-                )
-            )
 
         main_pipeline = self.shell_pipe(
             commands=pipeline_commands,

@@ -7,8 +7,9 @@ from snippy_ng.stages.vcf import (
     AddDeletionsToVCF,
     CollapseDiploidGenotypes,
     VariantContextFilter,
+    VariantQualityFilter,
     VcfConsensusFilter,
-    VcfFilterAsm,
+    VcfNormalisationAsm,
     VcfPassFilter,
     VcfToTab,
 )
@@ -71,6 +72,12 @@ class AsmPipelineBuilder(PipelineBuilder):
     haploid: bool = Field(
         default=True,
         description="Collapse diploid genotypes to haploid genotypes after consequence calling",
+    )
+    vcf_quality_filter: bool = Field(
+        default=True, description="Apply the variant quality filter to the output VCF"
+    )
+    vcf_context_filter: bool = Field(
+        default=True, description="Apply local-context variant filters to the output VCF"
     )
     report: bool = Field(default=True, description="Create a per-sample HTML report")
     report_scope: str = Field(
@@ -162,15 +169,28 @@ class AsmPipelineBuilder(PipelineBuilder):
             stages.append(caller)
             variants_file = caller.output.vcf
 
-        variant_filter = VcfFilterAsm(
+        vcf_normalisation = VcfNormalisationAsm(
             vcf=variants_file,
             reference=reference_file,
-            # hard code for asm-based calling
-            min_qual=self.min_qual,
             prefix=self.prefix,
         )
-        stages.append(variant_filter)
-        variants_file = variant_filter.output.vcf
+        stages.append(vcf_normalisation)
+        variants_file = vcf_normalisation.output.vcf
+
+        if self.vcf_quality_filter:
+            quality_filter = VariantQualityFilter(
+                vcf=variants_file,
+                min_qual_snp=self.min_qual,
+                min_qual_indel=self.min_qual,
+                min_qual_over_depth=0.0,
+                min_af=0.0,
+                min_mqm=0.0,
+                min_depth=1,
+                prefix=self.prefix,
+            )
+            if quality_filter.enabled:
+                stages.append(quality_filter)
+                variants_file = quality_filter.output.vcf
 
         if self.add_deletions_to_vcf and self.vcf is None:
             # Add zero-depth regions to VCF as symbolic deletion blocks
@@ -183,13 +203,14 @@ class AsmPipelineBuilder(PipelineBuilder):
             stages.append(add_deletions)
             variants_file = add_deletions.output.vcf
 
-        context_filter = VariantContextFilter(
-            vcf=variants_file,
-            prefix=self.prefix,
-        )
-        if context_filter.enabled:
-            stages.append(context_filter)
-            variants_file = context_filter.output.vcf
+        if self.vcf_context_filter:
+            context_filter = VariantContextFilter(
+                vcf=variants_file,
+                prefix=self.prefix,
+            )
+            if context_filter.enabled:
+                stages.append(context_filter)
+                variants_file = context_filter.output.vcf
 
         # Consequences calling
         consequences = BcftoolsConsequencesCaller(

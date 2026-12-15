@@ -3,10 +3,11 @@ from pathlib import Path
 from snippy_ng.context import Context
 from snippy_ng.stages.vcf import MIXED_SITE_GT_FILTER
 from snippy_ng.stages.vcf import VariantContextFilter
+from snippy_ng.stages.vcf import VariantQualityFilter
 from snippy_ng.utils.vcf import filter_variant_context_vcf
 from snippy_ng.stages.vcf import CollapseDiploidGenotypes
-from snippy_ng.stages.vcf import VcfFilterLong
-from snippy_ng.stages.vcf import VcfFilterShort
+from snippy_ng.stages.vcf import VcfNormalisationLong
+from snippy_ng.stages.vcf import VcfNormalisationShort
 from snippy_ng.stages.vcf import VcfToTab
 from snippy_ng.stages.vcf import VcfConsensusFilter
 
@@ -215,8 +216,8 @@ def test_vcf_to_tab_uses_bcftools_query_with_simple_default_columns():
     assert commands[0].output_file == Path("snps.tab")
 
 
-def test_vcf_filter_short_marks_heterozygous_sites_as_mixedsite():
-    stage = VcfFilterShort(
+def test_vcf_normalisation_short_marks_heterozygous_sites_as_mixedsite():
+    stage = VcfNormalisationShort(
         vcf=Path("calls.vcf"),
         reference=Path("ref.fa"),
         prefix="snps",
@@ -224,7 +225,7 @@ def test_vcf_filter_short_marks_heterozygous_sites_as_mixedsite():
 
     commands = stage.create_commands(Context(ram=4))
 
-    mixed_site_cmd = commands[0].processes[-3]
+    mixed_site_cmd = commands[0].processes[-2]
     assert mixed_site_cmd.command == [
         "bcftools",
         "filter",
@@ -238,8 +239,8 @@ def test_vcf_filter_short_marks_heterozygous_sites_as_mixedsite():
     ]
 
 
-def test_vcf_filter_short_splits_multiallelic_sites_before_collapse():
-    stage = VcfFilterShort(
+def test_vcf_normalisation_short_splits_multiallelic_sites_before_collapse():
+    stage = VcfNormalisationShort(
         vcf=Path("calls.vcf"),
         reference=Path("ref.fa"),
         prefix="snps",
@@ -261,8 +262,8 @@ def test_vcf_filter_short_splits_multiallelic_sites_before_collapse():
     ]
 
 
-def test_vcf_filter_long_marks_heterozygous_sites_as_mixedsite():
-    stage = VcfFilterLong(
+def test_vcf_normalisation_long_marks_heterozygous_sites_as_mixedsite():
+    stage = VcfNormalisationLong(
         vcf=Path("calls.vcf"),
         reference=Path("ref.fa"),
         reference_index=Path("ref.fa.fai"),
@@ -271,7 +272,7 @@ def test_vcf_filter_long_marks_heterozygous_sites_as_mixedsite():
 
     commands = stage.create_commands(Context(ram=4))
 
-    mixed_site_cmd = commands[2].processes[-2]
+    mixed_site_cmd = commands[2].processes[-1]
     assert mixed_site_cmd.command == [
         "bcftools",
         "filter",
@@ -285,8 +286,8 @@ def test_vcf_filter_long_marks_heterozygous_sites_as_mixedsite():
     ]
 
 
-def test_vcf_filter_long_splits_multiallelic_sites_before_collapse():
-    stage = VcfFilterLong(
+def test_vcf_normalisation_long_splits_multiallelic_sites_before_collapse():
+    stage = VcfNormalisationLong(
         vcf=Path("calls.vcf"),
         reference=Path("ref.fa"),
         reference_index=Path("ref.fa.fai"),
@@ -340,21 +341,20 @@ def test_collapse_diploid_genotypes_rewrites_gt_field(tmp_path):
     assert records[5][9] == "0:3"
 
 
-def test_vcf_filter_short_uses_dynamic_min_depth_file(tmp_path):
+def test_variant_quality_filter_uses_dynamic_min_depth_file(tmp_path):
     threshold = tmp_path / "threshold.txt"
     threshold.write_text("150\n")
 
-    stage = VcfFilterShort(
+    stage = VariantQualityFilter(
         vcf=Path("calls.vcf"),
-        reference=Path("ref.fa"),
         prefix="snps",
         min_depth=10,
         min_depth_file=threshold,
     )
 
-    commands = stage.create_commands(Context(ram=4))
+    commands = stage.create_commands(Context())
 
-    low_depth_cmd = commands[0].processes[-1]
+    low_depth_cmd = commands[0].processes[0]
     assert low_depth_cmd.command == [
         "bcftools",
         "filter",
@@ -364,36 +364,7 @@ def test_vcf_filter_short_uses_dynamic_min_depth_file(tmp_path):
         "+",
         "-e",
         "FMT/DP<150",
-        "-",
-    ]
-
-
-def test_vcf_filter_long_uses_dynamic_min_depth_file(tmp_path):
-    threshold = tmp_path / "threshold.txt"
-    threshold.write_text("150\n")
-
-    stage = VcfFilterLong(
-        vcf=Path("calls.vcf"),
-        reference=Path("ref.fa"),
-        reference_index=Path("ref.fa.fai"),
-        prefix="snps",
-        min_depth=10,
-        min_depth_file=threshold,
-    )
-
-    commands = stage.create_commands(Context(ram=4))
-
-    low_depth_cmd = commands[2].processes[-1]
-    assert low_depth_cmd.command == [
-        "bcftools",
-        "filter",
-        "-s",
-        "LOWDEPTH",
-        "-m",
-        "+",
-        "-e",
-        "FMT/DP<150",
-        "-",
+        "calls.vcf",
     ]
 
 
@@ -412,3 +383,119 @@ def test_vcf_consensus_filter_keeps_pass_and_zero_depth_only():
     ]
     assert commands[0].output_file == Path("snippy.consensus.vcf")
     assert stage.output.vcf == Path("snippy.consensus.vcf")
+
+
+def test_variant_quality_filter_builds_bcftools_expression(tmp_path):
+    vcf = tmp_path / "calls.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+                '##INFO=<ID=AF,Number=A,Type=Float,Description="AF">',
+                '##INFO=<ID=MQM,Number=1,Type=Float,Description="MQM">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+                "chr1\t10\t.\tA\tG\t60\tPASS\tDP=10;AF=0.9;MQM=60",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stage = VariantQualityFilter(vcf=vcf, prefix="snps", min_mqm=50, min_depth=0)
+    commands = stage.create_commands(Context())
+
+    assert len(commands) == 1
+    command = commands[0].processes[0].command
+    assert command[:7] == ["bcftools", "filter", "-s", "LowQual", "-m", "+", "-e"]
+    expression = command[7]
+    assert "QUAL<40" in expression
+    assert "QUAL<100" in expression
+    assert "INFO/DP>0 && QUAL/INFO/DP<8" in expression
+    assert "INFO/AF<0.6" in expression
+    assert "INFO/MQM<50" in expression
+    assert commands[0].output_file == Path("snps.quality.vcf")
+
+
+def test_variant_quality_filter_uses_format_tags_when_info_tags_absent(tmp_path):
+    vcf = tmp_path / "calls.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+                '##FORMAT=<ID=AF,Number=A,Type=Float,Description="AF">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts",
+                "chr1\t10\t.\tA\tG\t60\tPASS\t.\tGT:DP:AF\t1/1:10:0.9",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stage = VariantQualityFilter(
+        vcf=vcf,
+        prefix="snps",
+        min_qual_snp=15,
+        min_qual_indel=15,
+        min_qual_over_depth=8,
+        min_af=0.5,
+        min_depth=0,
+    )
+    expression = stage.create_commands(Context())[0].processes[0].command[7]
+
+    assert "FMT/DP>0 && QUAL/FMT/DP<8" in expression
+    assert "FMT/AF<0.5" in expression
+
+
+def test_variant_quality_filter_uses_paper_defaults():
+    stage = VariantQualityFilter(vcf=Path("calls.vcf"), prefix="snps")
+
+    assert stage.min_qual_snp == 40
+    assert stage.min_qual_indel == 100
+    assert stage.min_qual_over_depth == 8
+    assert stage.min_af == 0.6
+    assert stage.output.vcf == Path("snps.quality.vcf")
+    assert stage.enabled is True
+
+
+def _clear_variant_quality_env(monkeypatch):
+    for name in (
+        "MIN_QUAL_SNP",
+        "MIN_QUAL_INDEL",
+        "MIN_QUAL_OVER_DEPTH",
+        "MIN_AF",
+        "MIN_MQM",
+    ):
+        monkeypatch.delenv(f"SNIPPY_NG_VARIANT_QUALITY_{name}", raising=False)
+
+
+def test_variant_quality_filter_uses_caller_defaults(monkeypatch):
+    _clear_variant_quality_env(monkeypatch)
+
+    clair3 = VariantQualityFilter(
+        vcf=Path("calls.vcf"), prefix="snps", caller="clair3", platform="ont"
+    )
+    assert clair3.min_qual_snp == 15
+    assert clair3.min_qual_indel == 15
+    assert clair3.min_qual_over_depth == 0
+    assert clair3.min_af == 0.5
+
+    illumina = VariantQualityFilter(
+        vcf=Path("calls.vcf"), prefix="snps", caller="freebayes", platform="illumina"
+    )
+    assert illumina.min_qual_snp == 60
+    assert illumina.min_qual_over_depth == 15
+    assert illumina.min_mqm == 50
+
+
+def test_variant_quality_filter_envvar_overrides_caller_default(monkeypatch):
+    _clear_variant_quality_env(monkeypatch)
+    monkeypatch.setenv("SNIPPY_NG_VARIANT_QUALITY_MIN_QUAL_SNP", "22")
+
+    stage = VariantQualityFilter(
+        vcf=Path("calls.vcf"), prefix="snps", caller="clair3", platform="ont"
+    )
+
+    assert stage.min_qual_snp == 22
+    assert stage.min_qual_indel == 15

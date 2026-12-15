@@ -6,7 +6,13 @@ import snippy_ng.pipelines as _pl
 from snippy_ng.stages.consensus import BcftoolsPseudoAlignment
 from snippy_ng.stages.filtering import BamReferenceValidator, SamtoolsFilter
 from snippy_ng.stages.masks import DepthBedsFromBam, ApplyDepthMaskToFasta, MinDepthThresholdFromBam
-from snippy_ng.stages.vcf import AddDeletionsToVCF, VcfFilterLong, VcfFilterShort
+from snippy_ng.stages.vcf import (
+    AddDeletionsToVCF,
+    VariantContextFilter,
+    VariantQualityFilter,
+    VcfNormalisationLong,
+    VcfNormalisationShort,
+)
 from tests.cli.helpers import assert_cli_result, run_cli_command, write_dummy_files
 
 
@@ -49,7 +55,7 @@ def test_short_pipeline_uses_combined_depth_beds(tmp_path):
     depth_beds = _stage_instances(DepthBedsFromBam)[0]
     add_deletions = _stage_instances(AddDeletionsToVCF)[0]
     depth_mask = _stage_instances(ApplyDepthMaskToFasta)[0]
-    vcf_filter = _stage_instances(VcfFilterShort)[0]
+    quality_filter = _stage_instances(VariantQualityFilter)[0]
 
     assert add_deletions.zero_depth_bed == Path("snippy.zerodepth.bed")
     assert add_deletions.zero_depth_bed == depth_beds.output.zero_depth_bed
@@ -57,8 +63,8 @@ def test_short_pipeline_uses_combined_depth_beds(tmp_path):
     assert depth_mask.mask_bed == Path("snippy.mindepth.bed")
     assert depth_mask.mask_bed == depth_beds.output.min_depth_bed
     # fixed --min-depth is used directly; no dynamic threshold stage
-    assert vcf_filter.min_depth == 10
-    assert vcf_filter.min_depth_file is None
+    assert quality_filter.min_depth == 10
+    assert quality_filter.min_depth_file is None
     assert depth_beds.min_depth == 10
     assert depth_beds.min_depth_file is None
     assert depth_mask.min_depth_file is None
@@ -136,14 +142,14 @@ def test_long_pipeline_uses_combined_depth_beds(tmp_path):
     depth_beds = _stage_instances(DepthBedsFromBam)[0]
     add_deletions = _stage_instances(AddDeletionsToVCF)[0]
     depth_mask = _stage_instances(ApplyDepthMaskToFasta)[0]
-    vcf_filter = _stage_instances(VcfFilterLong)[0]
+    quality_filter = _stage_instances(VariantQualityFilter)[0]
 
     assert add_deletions.zero_depth_bed == depth_beds.output.zero_depth_bed
     assert add_deletions.low_depth_bed == depth_beds.output.min_depth_bed
     assert depth_mask.mask_bed == depth_beds.output.min_depth_bed
     # fixed --min-depth is used directly; no dynamic threshold stage
-    assert vcf_filter.min_depth == 10
-    assert vcf_filter.min_depth_file is None
+    assert quality_filter.min_depth == 10
+    assert quality_filter.min_depth_file is None
     assert depth_beds.min_depth_file is None
     assert depth_mask.min_depth_file is None
     assert _stage_types().index(BcftoolsPseudoAlignment) < _stage_types().index(ApplyDepthMaskToFasta)
@@ -193,15 +199,15 @@ def test_short_pipeline_default_min_depth_is_dynamic(tmp_path):
 
     threshold_txt = _stage_instances(MinDepthThresholdFromBam)[0].output.threshold_txt
     depth_beds = _stage_instances(DepthBedsFromBam)[0]
-    vcf_filter = _stage_instances(VcfFilterShort)[0]
+    quality_filter = _stage_instances(VariantQualityFilter)[0]
     depth_mask = _stage_instances(ApplyDepthMaskToFasta)[0]
 
-    assert vcf_filter.min_depth_file == threshold_txt
+    assert quality_filter.min_depth_file == threshold_txt
     assert depth_beds.min_depth_file == threshold_txt
     assert depth_mask.min_depth_file == threshold_txt
     # threshold must be computed before any stage consumes it
     threshold_index = _stage_types().index(MinDepthThresholdFromBam)
-    assert threshold_index < _stage_types().index(VcfFilterShort)
+    assert threshold_index < _stage_types().index(VcfNormalisationShort)
     assert threshold_index < _stage_types().index(DepthBedsFromBam)
 
 
@@ -227,13 +233,86 @@ def test_long_pipeline_default_min_depth_is_dynamic(tmp_path):
 
     threshold_txt = _stage_instances(MinDepthThresholdFromBam)[0].output.threshold_txt
     depth_beds = _stage_instances(DepthBedsFromBam)[0]
-    vcf_filter = _stage_instances(VcfFilterLong)[0]
+    quality_filter = _stage_instances(VariantQualityFilter)[0]
     depth_mask = _stage_instances(ApplyDepthMaskToFasta)[0]
 
-    assert vcf_filter.min_depth_file == threshold_txt
+    assert quality_filter.min_depth_file == threshold_txt
     assert depth_beds.min_depth_file == threshold_txt
     assert depth_mask.min_depth_file == threshold_txt
     # threshold must be computed before any stage consumes it
     threshold_index = _stage_types().index(MinDepthThresholdFromBam)
-    assert threshold_index < _stage_types().index(VcfFilterLong)
+    assert threshold_index < _stage_types().index(VcfNormalisationLong)
     assert threshold_index < _stage_types().index(DepthBedsFromBam)
+
+
+def test_long_pipeline_vcf_quality_filter_switch(tmp_path):
+    paths = {
+        "ref": tmp_path / "ref.fa",
+        "reads": tmp_path / "reads.fq",
+        "out_on": tmp_path / "out_on",
+        "out_off": tmp_path / "out_off",
+    }
+    write_dummy_files(paths, ["ref", "reads"])
+
+    result = run_cli_command([
+        "long", "--reference", str(paths["ref"]), "--reads", str(paths["reads"]),
+        "--caller", "freebayes", "--outdir", str(paths["out_on"]), "--skip-check",
+    ])
+    assert_cli_result(result, 0, True)
+    assert VariantQualityFilter in _stage_types()
+
+    result = run_cli_command([
+        "long", "--reference", str(paths["ref"]), "--reads", str(paths["reads"]),
+        "--caller", "freebayes", "--outdir", str(paths["out_off"]), "--skip-check",
+        "--no-vcf-quality-filter",
+    ])
+    assert_cli_result(result, 0, True)
+    assert VariantQualityFilter not in _stage_types()
+
+
+def test_long_pipeline_vcf_context_filter_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("SNIPPY_NG_VARIANT_CONTEXT_MAX_LOCAL_SNPS", "2")
+    monkeypatch.setenv("SNIPPY_NG_VARIANT_CONTEXT_LOCAL_SNP_WINDOW", "10")
+
+    paths = {
+        "ref": tmp_path / "ref.fa",
+        "reads": tmp_path / "reads.fq",
+        "out_on": tmp_path / "out_on",
+        "out_off": tmp_path / "out_off",
+    }
+    write_dummy_files(paths, ["ref", "reads"])
+
+    result = run_cli_command([
+        "long", "--reference", str(paths["ref"]), "--reads", str(paths["reads"]),
+        "--caller", "freebayes", "--outdir", str(paths["out_on"]), "--skip-check",
+    ])
+    assert_cli_result(result, 0, True)
+    assert VariantContextFilter in _stage_types()
+
+    result = run_cli_command([
+        "long", "--reference", str(paths["ref"]), "--reads", str(paths["reads"]),
+        "--caller", "freebayes", "--outdir", str(paths["out_off"]), "--skip-check",
+        "--no-vcf-context-filter",
+    ])
+    assert_cli_result(result, 0, True)
+    assert VariantContextFilter not in _stage_types()
+
+
+def test_long_pipeline_quality_filter_reads_envvar(monkeypatch, tmp_path):
+    monkeypatch.setenv("SNIPPY_NG_VARIANT_QUALITY_MIN_QUAL_SNP", "22")
+
+    paths = {
+        "ref": tmp_path / "ref.fa",
+        "reads": tmp_path / "reads.fq",
+        "out": tmp_path / "output",
+    }
+    write_dummy_files(paths, ["ref", "reads"])
+
+    result = run_cli_command([
+        "long", "--reference", str(paths["ref"]), "--reads", str(paths["reads"]),
+        "--caller", "freebayes", "--outdir", str(paths["out"]), "--skip-check",
+    ])
+
+    assert_cli_result(result, 0, True)
+    quality_filter = _stage_instances(VariantQualityFilter)[0]
+    assert quality_filter.min_qual_snp == 22

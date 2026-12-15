@@ -136,7 +136,17 @@ from snippy_ng.cli.utils.globals import CommandWithGlobals, add_snippy_global_op
     "--min-qual",
     default=None,
     type=click.FLOAT,
-    help="Minimum QUAL threshold for low quality variant masking. Default is AUTO for Clair3 and 100 for FreeBayes",
+    help="Override the SNP and indel QUAL thresholds in the variant quality filter",
+)
+@click.option(
+    "--vcf-quality-filter/--no-vcf-quality-filter",
+    default=True,
+    help="Apply variant quality filters (QUAL, QUAL/DP, AF, MQM) to the output VCF",
+)
+@click.option(
+    "--vcf-context-filter/--no-vcf-context-filter",
+    default=True,
+    help="Apply local-context variant filters to the output VCF",
 )
 @click.option(
     "--report/--no-report", default=True, help="Create a per-sample HTML report"
@@ -162,6 +172,8 @@ def long(
     max_clip_fraction: Optional[float],
     model: Optional[Path],
     min_qual: Optional[float],
+    vcf_quality_filter: bool,
+    vcf_context_filter: bool,
     report: bool,
     prefix: str,
     sample_name: Optional[str],
@@ -218,9 +230,6 @@ def long(
     reference_accession = reference if isinstance(reference, str) else None
     reference_path = None if reference_accession else Path(reference)
 
-    if min_qual is None and caller == "freebayes":
-        min_qual = 100.0
-
     # Convert reads to Path if needed
     reads_path = reads if reads is None or isinstance(reads, Path) else Path(reads)
 
@@ -253,6 +262,8 @@ def long(
         max_clip_fraction=max_clip_fraction,
         mask=mask,
         min_depth=min_depth,
+        vcf_quality_filter=vcf_quality_filter,
+        vcf_context_filter=vcf_context_filter,
         report=report,
     ).build()
 

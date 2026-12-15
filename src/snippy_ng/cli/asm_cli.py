@@ -60,6 +60,16 @@ from snippy_ng.cli.utils.globals import CommandWithGlobals, add_snippy_global_op
     help="Extra options for the assembly caller",
 )
 @click.option(
+    "--vcf-quality-filter/--no-vcf-quality-filter",
+    default=True,
+    help="Apply the variant quality filter to the output VCF",
+)
+@click.option(
+    "--vcf-context-filter/--no-vcf-context-filter",
+    default=True,
+    help="Apply local-context variant filters to the output VCF",
+)
+@click.option(
     "--report/--no-report", default=True, help="Create a per-sample HTML report"
 )
 def asm(
@@ -70,6 +80,8 @@ def asm(
     mask: Optional[Path],
     caller: Literal["nucmer", "paftools"],
     caller_opts: str,
+    vcf_quality_filter: bool,
+    vcf_context_filter: bool,
     report: bool,
     prefix: str,
     sample_name: Optional[str],
@@ -118,6 +130,8 @@ def asm(
         caller=caller,
         caller_opts=caller_opts,
         mask=mask,
+        vcf_quality_filter=vcf_quality_filter,
+        vcf_context_filter=vcf_context_filter,
         report=report,
     ).build()
 

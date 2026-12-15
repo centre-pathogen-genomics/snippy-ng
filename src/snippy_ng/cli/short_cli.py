@@ -118,9 +118,19 @@ from snippy_ng.cli.utils.globals import CommandWithGlobals, add_snippy_global_op
 )
 @click.option(
     "--min-qual",
-    default=100,
+    default=None,
     type=click.FLOAT,
-    help="Mark variants below this QUAL threshold as LowQual in the output VCF",
+    help="Override the SNP and indel QUAL thresholds in the variant quality filter",
+)
+@click.option(
+    "--vcf-quality-filter/--no-vcf-quality-filter",
+    default=True,
+    help="Apply variant quality filters (QUAL, QUAL/DP, AF, MQM) to the output VCF",
+)
+@click.option(
+    "--vcf-context-filter/--no-vcf-context-filter",
+    default=True,
+    help="Apply local-context variant filters to the output VCF",
 )
 @click.option(
     "--report/--no-report", default=True, help="Create a per-sample HTML report"
@@ -142,7 +152,9 @@ def short(
     aligner_opts: str,
     caller_opts: str,
     caller_map_qual: int,
-    min_qual: float,
+    min_qual: Optional[float],
+    vcf_quality_filter: bool,
+    vcf_context_filter: bool,
     report: bool,
     prefix: str,
     sample_name: Optional[str],
@@ -229,6 +241,8 @@ def short(
         min_depth=min_depth,
         min_qual=min_qual,
         min_mapping_quality=caller_map_qual,
+        vcf_quality_filter=vcf_quality_filter,
+        vcf_context_filter=vcf_context_filter,
         report=report,
     ).build()
 

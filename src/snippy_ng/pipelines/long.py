@@ -18,8 +18,9 @@ from snippy_ng.stages.vcf import (
     AddDeletionsToVCF,
     CollapseDiploidGenotypes,
     VariantContextFilter,
+    VariantQualityFilter,
     VcfConsensusFilter,
-    VcfFilterLong,
+    VcfNormalisationLong,
     VcfPassFilter,
     VcfToTab,
 )
@@ -111,7 +112,7 @@ class LongPipelineBuilder(PipelineBuilder):
     )
     min_qual: Optional[float] = Field(
         default=None,
-        description="Mark variants below this QUAL threshold as LowQual in the output VCF",
+        description="Override the SNP and indel QUAL thresholds in the variant quality filter",
     )
     min_mapping_quality: int = Field(
         default=10, description="Minimum mapping quality for calls and depth masks"
@@ -132,6 +133,12 @@ class LongPipelineBuilder(PipelineBuilder):
     haploid: bool = Field(
         default=True,
         description="Collapse diploid genotypes to haploid genotypes after consequence calling",
+    )
+    vcf_quality_filter: bool = Field(
+        default=True, description="Apply the variant quality filter to the output VCF"
+    )
+    vcf_context_filter: bool = Field(
+        default=True, description="Apply local-context variant filters to the output VCF"
     )
     report: bool = Field(default=True, description="Create per-sample HTML report")
     report_scope: str = Field(
@@ -353,17 +360,31 @@ class LongPipelineBuilder(PipelineBuilder):
             stages.append(caller_stage)
             variants_file = caller_stage.output.vcf
 
-        variant_filter = VcfFilterLong(
+        vcf_normalisation = VcfNormalisationLong(
             vcf=variants_file,
             reference=reference_file,
             reference_index=reference_index,
-            min_qual=self.min_qual,
-            min_depth=fixed_min_depth,
-            min_depth_file=min_depth_file,
             **globals,
         )
-        stages.append(variant_filter)
-        variants_file = variant_filter.output.vcf
+        stages.append(vcf_normalisation)
+        variants_file = vcf_normalisation.output.vcf
+
+        if self.vcf_quality_filter:
+            quality_filter_options = {
+                "caller": self.caller,
+                "platform": "ont",
+                "min_depth": fixed_min_depth,
+                "min_depth_file": min_depth_file,
+            }
+            if self.min_qual is not None:
+                quality_filter_options["min_qual_snp"] = self.min_qual
+                quality_filter_options["min_qual_indel"] = self.min_qual
+            quality_filter = VariantQualityFilter(
+                vcf=variants_file, **quality_filter_options, **globals
+            )
+            if quality_filter.enabled:
+                stages.append(quality_filter)
+                variants_file = quality_filter.output.vcf
 
         depth_beds = DepthBedsFromBam(
             bam=aligned_reads,
@@ -385,13 +406,14 @@ class LongPipelineBuilder(PipelineBuilder):
             stages.append(add_deletions)
             variants_file = add_deletions.output.vcf
 
-        context_filter = VariantContextFilter(
-            vcf=variants_file,
-            **globals,
-        )
-        if context_filter.enabled:
-            stages.append(context_filter)
-            variants_file = context_filter.output.vcf
+        if self.vcf_context_filter:
+            context_filter = VariantContextFilter(
+                vcf=variants_file,
+                **globals,
+            )
+            if context_filter.enabled:
+                stages.append(context_filter)
+                variants_file = context_filter.output.vcf
 
         # Consequences calling
         consequences = BcftoolsConsequencesCaller(
